@@ -49,6 +49,39 @@ pub struct ProjectFile {
     /// The game animations added to the scene as actions (`anim_scene.py`), each `<file>:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scene_anims: Vec<String>,
+    /// What the build does to fit animations to the model ([`crate::retarget`]).
+    #[serde(default, skip_serializing_if = "RetargetOptions::is_off")]
+    pub retarget: RetargetOptions,
+}
+
+/// How a project's build fits animations to its model ([`crate::retarget`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetargetOptions {
+    /// The game's bones the scene moves are given the scene's places, and every animation the model plays is
+    /// fitted to them (new proportions: a character made a child, say).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proportions: bool,
+    /// Another model (a romfs path) whose clips of the same names the model takes, retargeted to its skeleton
+    /// ([`crate::retarget_motion`]): another character's motion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_from: Option<String>,
+    /// Takes the other model's clips of another length too (the game's sounds and effects for their frames stay at
+    /// their frames).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub motion_other_lengths: bool,
+    /// Another model (a romfs path) whose clips the model lacks are added to its animation files, retargeted
+    /// (child Link given adult Link's hammer swings, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_from: Option<String>,
+    /// Which of them: words one of which a clip's name holds (spaces or commas between them); empty: all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub add_filter: String,
+}
+
+impl RetargetOptions {
+    pub fn is_off(&self) -> bool {
+        *self == RetargetOptions::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +365,7 @@ pub fn create(
             check: Map::new(),
             cloth_scene: cloth_in_scene,
             scene_anims: Vec::new(),
+            retarget: RetargetOptions::default(),
         },
     };
     project.save()?;

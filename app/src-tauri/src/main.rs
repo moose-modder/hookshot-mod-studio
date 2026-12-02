@@ -13,7 +13,7 @@ use modstudio_core::build::{self, BuildReport};
 use modstudio_core::catalog::{self, ModelEntry};
 use modstudio_core::model::{self, Loaded};
 use modstudio_core::progress::{Event, Progress};
-use modstudio_core::project::{self, Project, ProjectFile};
+use modstudio_core::project::{self, Project, ProjectFile, RetargetOptions};
 use modstudio_core::settings::{Settings, Status};
 use modstudio_core::{anim, cloth, mods, preview, tools};
 use modstudio_formats::romfs::Romfs;
@@ -474,6 +474,15 @@ async fn get_project(state: State<'_, App>, file: PathBuf) -> Result<ProjectView
     })
 }
 
+/// How the project's build fits animations to its model (`retarget` in project.json), saved; the project's data back.
+#[tauri::command]
+async fn set_retarget(file: PathBuf, retarget: RetargetOptions) -> Result<ProjectFile> {
+    let mut p = Project::load(&file).map_err(err)?;
+    p.data.retarget = retarget;
+    p.save().map_err(err)?;
+    Ok(p.data)
+}
+
 #[tauri::command]
 async fn create_project(
     app: AppHandle,
@@ -719,6 +728,7 @@ fn main() {
             model_preview,
             list_projects,
             get_project,
+            set_retarget,
             create_project,
             build_project,
             add_cloth_to_scene,

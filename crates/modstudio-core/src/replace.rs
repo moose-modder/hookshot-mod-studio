@@ -72,6 +72,18 @@ pub struct GeometryReport {
     /// The names of the bones added, in the skeleton's order.
     #[serde(skip)]
     pub added_names: Vec<String>,
+    /// The game's bones given the scene's places ([`ReplaceOptions::moved_bones`]): "<name> <distance> cm".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_bones: Vec<String>,
+}
+
+/// What a build asks of a model's rebuild beyond its meshes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplaceOptions {
+    /// The game's bones the scene moved take the scene's places in the skeleton (the build fits the model's
+    /// animations to them, [`crate::retarget`]), instead of being put back with a warning. A scene at another size
+    /// than the game's is then taken as it is, unless its size is a power of ten (a glTF import's unit scale).
+    pub moved_bones: bool,
 }
 
 impl GeometryReport {
@@ -916,7 +928,8 @@ fn shape_geometry(
 /// Bones the scene has where the game's skeleton has them no more (by more than MOVED_BONE). The skeleton is
 /// kept: the game's animations set each animated bone's own position (the townsman's hold the rest positions of
 /// 99 of its 168 bones, the wrists' 101 times; examples/anim_probe.rs), so a moved bone would be put back.
-/// Meshes stay as modelled, bending around the bones' places in the game.
+/// Meshes stay as modelled, bending around the bones' places in the game. With [`ReplaceOptions::moved_bones`] the
+/// skeleton takes the scene's places instead ([`scene_skeleton`]) and the build fits the animations to them.
 const MOVED_BONE: f32 = 0.001;
 
 fn moved_bones(
@@ -950,11 +963,96 @@ fn moved_bones(
         .map(|(d, n)| format!("{n} {:.1} cm", d * 100.0))
         .collect();
     report.warn(format!(
-        "{} bone(s) moved in the scene ({}{}): the game keeps its skeleton (its animations set where each bone is), so meshes bend around the bones' places in the game. Reshape the mesh instead of moving bones.",
+        "{} bone(s) moved in the scene ({}{}): the game keeps its skeleton (its animations set where each bone is), so meshes bend around the bones' places in the game. Reshape the mesh instead of moving bones, or turn on the project's \"Fit the animations to moved bones\" to give the model the scene's skeleton.",
         moved.len(),
         list.join(", "),
         if moved.len() > 8 { ", ..." } else { "" }
     ));
+}
+
+/// A game bone given a new place: its index, its translation relative to its parent.
+type MovedBone = (usize, [f32; 3]);
+
+/// The game's bones at the scene's places: parents first, each bone the scene has more than MOVED_BONE from where
+/// the skeleton (as moved so far) puts it gets the translation that puts it there; its rotation and scale stay the
+/// game's (so an animation's rotations keep their meaning, [`crate::retarget`]). `local`: the bones' own matrices in
+/// the game. Each moved bone with its new translation, and the report's lines for them.
+fn scene_skeleton(
+    model: &Model,
+    gltf: &Gltf,
+    scene_world: &[Mat4],
+    local: &[Mat4],
+    bones: &BTreeMap<&str, usize>,
+) -> Result<(Vec<MovedBone>, Vec<String>)> {
+    let count = model.skeleton.bones.len();
+    let mut scene_at: Vec<Option<[f32; 3]>> = vec![None; count];
+    for (node, m) in scene_world.iter().enumerate() {
+        if let Some(&b) = bones.get(gltf.node_name(node).as_str()) {
+            scene_at[b] = Some([m[12], m[13], m[14]]);
+        }
+    }
+    // parents before children
+    let mut order = Vec::with_capacity(count);
+    let mut placed = vec![false; count];
+    for start in 0..count {
+        let mut chain = vec![start];
+        while let Some(p) = model.skeleton.bones[*chain.last().expect("one")].parent {
+            if placed[p] || chain.contains(&p) || chain.len() > count {
+                break;
+            }
+            chain.push(p);
+        }
+        for &b in chain.iter().rev() {
+            if !placed[b] {
+                placed[b] = true;
+                order.push(b);
+            }
+        }
+    }
+    let mut world: Vec<Mat4> = vec![math::IDENTITY; count];
+    let mut moved = Vec::new();
+    let mut lines = Vec::new();
+    for b in order {
+        let parent = model.skeleton.bones[b]
+            .parent
+            .map_or(math::IDENTITY, |p| world[p]);
+        let mut own = local[b];
+        let here = math::mul(&parent, &own);
+        if let Some(at) = scene_at[b] {
+            let d = ((at[0] - here[12]).powi(2)
+                + (at[1] - here[13]).powi(2)
+                + (at[2] - here[14]).powi(2))
+            .sqrt();
+            if d > MOVED_BONE {
+                let back = math::inverse_affine(&parent).ok_or_else(|| {
+                    Error(format!(
+                        "bone {}: its parent's place can't be undone",
+                        model.skeleton.bones[b].name
+                    ))
+                })?;
+                let t = math::transform_point(&back, at);
+                own[12] = t[0];
+                own[13] = t[1];
+                own[14] = t[2];
+                moved.push((b, t));
+                lines.push((d, model.skeleton.bones[b].name.clone()));
+            }
+        }
+        world[b] = math::mul(&parent, &own);
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let lines = lines
+        .into_iter()
+        .map(|(d, n)| format!("{n} {:.1} cm", d * 100.0))
+        .collect();
+    Ok((moved, lines))
+}
+
+/// Whether a scene `size` times the game's is a glTF import's unit scale (a power of ten), not a model made smaller
+/// or larger on purpose.
+fn unit_scale(size: f64) -> bool {
+    let l = size.log10();
+    l.round() != 0.0 && (l - l.round()).abs() < 0.02
 }
 
 /// How far the scene's size may be from the game's before it's taken back to the game's (moving bones on purpose
@@ -1275,6 +1373,8 @@ pub struct SceneGeometry {
     /// Shapes stored as meshlets: each LOD's geometry.
     pub meshlets: BTreeMap<usize, Vec<MeshletGeometry>>,
     pub new_bones: Vec<NewBone>,
+    /// The game's bones given the scene's places (index, translation): [`ReplaceOptions::moved_bones`].
+    pub moved: Vec<(usize, [f32; 3])>,
     pub skin_bones: BTreeMap<usize, Vec<u16>>,
     pub report: GeometryReport,
 }
@@ -1435,8 +1535,18 @@ pub fn geometry_from_gltf_with(
     gltf: &Gltf,
     unchanged: &BTreeSet<String>,
 ) -> Result<SceneGeometry> {
+    geometry_from_gltf_opts(model, gltf, unchanged, ReplaceOptions::default())
+}
+
+/// [`geometry_from_gltf_with`], with `options`.
+pub fn geometry_from_gltf_opts(
+    model: &Model,
+    gltf: &Gltf,
+    unchanged: &BTreeSet<String>,
+    options: ReplaceOptions,
+) -> Result<SceneGeometry> {
     let mut report = GeometryReport::default();
-    let (_, game_world) = bone_matrices(model)?;
+    let (game_local, game_world) = bone_matrices(model)?;
     let mut scene_world = gltf.world_matrices()?;
     let game_bones: BTreeMap<&str, usize> = model
         .skeleton
@@ -1457,7 +1567,9 @@ pub fn geometry_from_gltf_with(
         })
         .collect();
     let mut to_game = math::IDENTITY;
-    if let Some((m, size)) = scene_to_game(&pairs) {
+    if let Some((m, size)) = scene_to_game(&pairs)
+        && (!options.moved_bones || unit_scale(size))
+    {
         report.warn(format!(
             "The scene is {} (its skeleton is the game's, scaled): the model was taken back to the game's size, as the game keeps its skeleton. A scaled armature does this, or a glTF import into a Blender scene whose unit scale isn't 1 (0.01 makes models 100 times larger); keep both at 1.",
             size_words(size)
@@ -1468,8 +1580,32 @@ pub fn geometry_from_gltf_with(
         to_game = m;
         report.scene_to_game = Some(m);
     }
-    // Per shape, the scene's mesh of each LOD (0: the mesh itself).
-    moved_bones(model, gltf, &game_world, &scene_world, bones, &mut report);
+    // the game's bones the scene moved: at the scene's places (and the world as they put it), or put back
+    let (moved, world) = if options.moved_bones {
+        let (moved, lines) = scene_skeleton(model, gltf, &scene_world, &game_local, bones)?;
+        report.moved_bones = lines;
+        let skeleton =
+            bfres_bones::with_moved(&model.skeleton, &moved).context("the scene's skeleton")?;
+        let (_, world) = crate::model::bone_matrices_of(model, &skeleton)?;
+        (moved, world)
+    } else {
+        moved_bones(model, gltf, &game_world, &scene_world, bones, &mut report);
+        (Vec::new(), game_world.clone())
+    };
+    // the bones whose place at rest changed (a moved one, or one below it): shapes on them are written again
+    let shifted: Vec<bool> = (0..world.len())
+        .map(|b| world[b] != game_world[b])
+        .collect();
+    let on_shifted = |shape: &Shape| -> bool {
+        if shape.skin_count == 0 {
+            shifted.get(shape.bone).copied().unwrap_or(false)
+        } else {
+            shape
+                .skin_bone_indices
+                .iter()
+                .any(|&b| shifted.get(b as usize).copied().unwrap_or(false))
+        }
+    };
     // the scene's new bones, added to the skeleton: what the meshes' vertices refer to
     let new_bones = new_bones_of(model, gltf, &scene_world, &mut report)?;
     let skeleton = if new_bones.is_empty() {
@@ -1477,6 +1613,7 @@ pub fn geometry_from_gltf_with(
     } else {
         bfres_bones::with_bones(&model.skeleton, &new_bones).context("the scene's new bones")?
     };
+    let skeleton = bfres_bones::with_moved(&skeleton, &moved).context("the scene's skeleton")?;
     let bones: BTreeMap<&str, usize> = skeleton
         .bones
         .iter()
@@ -1540,9 +1677,10 @@ pub fn geometry_from_gltf_with(
                 Some(_) => {
                     // (warnings about a mesh that turns out unchanged would only be noise)
                     let mut own = GeometryReport::default();
-                    let g =
-                        meshlet_lods(shape, ms.lods.len(), ms.flags, &lods, &game_world, &mut own)?;
-                    if unchanged.contains(&shape.name) || same_meshlets(&game, &g[0]) {
+                    let g = meshlet_lods(shape, ms.lods.len(), ms.flags, &lods, &world, &mut own)?;
+                    if !on_shifted(shape)
+                        && (unchanged.contains(&shape.name) || same_meshlets(&game, &g[0]))
+                    {
                         (None, "kept")
                     } else {
                         for w in own.warnings {
@@ -1589,8 +1727,10 @@ pub fn geometry_from_gltf_with(
             Some(_) => {
                 // (warnings about a mesh that turns out unchanged would only be noise)
                 let mut own = GeometryReport::default();
-                let g = shape_geometry(model, &skeleton, shape, &lods, &game_world, &mut own)?;
-                let same = if unchanged.contains(&shape.name) {
+                let g = shape_geometry(model, &skeleton, shape, &lods, &world, &mut own)?;
+                let same = if on_shifted(shape) {
+                    Err("its bones moved".to_owned())
+                } else if unchanged.contains(&shape.name) {
                     Ok(())
                 } else {
                     same_as_game(model, shape, &g, new_bones.len())?
@@ -1647,6 +1787,7 @@ pub fn geometry_from_gltf_with(
         shapes: out,
         meshlets,
         new_bones,
+        moved,
         skin_bones,
         report,
     })
@@ -1666,6 +1807,7 @@ pub fn replace_model(
     model_path: &Path,
     glb: &Path,
     out_romfs: &Path,
+    options: ReplaceOptions,
 ) -> Result<ReplaceSummary> {
     let mut decoder = romfs.decoder()?;
     let loaded = Loaded::read(romfs, &mut decoder, model_path)?;
@@ -1685,8 +1827,16 @@ pub fn replace_model(
         .ok()
         .and_then(|t| serde_json::from_str::<Unchanged>(&t).ok())
         .unwrap_or_default();
-    let mut scene = geometry_from_gltf_with(model, &gltf, &unchanged.meshes)?;
+    let mut scene = geometry_from_gltf_opts(model, &gltf, &unchanged.meshes, options)?;
     let data = if model.shapes.iter().any(|s| s.is_meshlet()) {
+        if !scene.moved.is_empty() {
+            scene.report.warn(format!(
+                "{} bone(s) moved in the scene: map pieces and objects stored as meshlets keep their skeleton; put back",
+                scene.moved.len()
+            ));
+            scene.moved.clear();
+            scene.report.moved_bones.clear();
+        }
         if !scene.new_bones.is_empty() {
             scene.report.warn(format!(
                 "{} new bone(s) in the scene: map pieces and objects stored as meshlets don't take new bones (their meshes follow one bone); left out",
@@ -1698,8 +1848,14 @@ pub fn replace_model(
         }
         bfres_write::write_meshlets(&bfres, &scene.meshlets).context("writing the model")?
     } else {
-        bfres_write::write_edited(&bfres, &scene.shapes, &scene.new_bones, &scene.skin_bones)
-            .context("writing the model")?
+        bfres_write::write_edited(
+            &bfres,
+            &scene.shapes,
+            &scene.new_bones,
+            &scene.skin_bones,
+            &scene.moved,
+        )
+        .context("writing the model")?
     };
     let mut report = scene.report;
     // the new bones' tips, as the scene has them (taken to the game's size where the scene isn't), and which have

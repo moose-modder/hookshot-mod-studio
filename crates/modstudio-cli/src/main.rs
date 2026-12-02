@@ -23,9 +23,11 @@ Usage:
       the model as the app's 3D view shows it: one .glb with the base colour textures in it (eyes drawn
       as the game's eye shader draws them)
   modstudio replace <model.bfres.zs> <scene.glb> <out-romfs> --romfs <romfs> [--textures <dir>]
+                    [--moved-bones]
       the model rebuilt from Blender's glTF export of its scene (each mesh replaces the game's mesh of its
       name), written compressed under <out-romfs> at the model's path; with --textures, every <name>.png in
-      <dir> replaces the game's texture <name> (under <out-romfs>/Tex)
+      <dir> replaces the game's texture <name> (under <out-romfs>/Tex); with --moved-bones, the game's bones
+      the scene moved take the scene's places (the game's animations aren't fitted: a build does that)
   modstudio decompress <file.zs> <out> --romfs <romfs>
       decompress a .zs file with the game's dictionaries
   modstudio texture <file.bntx.zs> <out.png> --romfs <romfs>
@@ -61,6 +63,18 @@ Making mods (what the app does, with the same settings):
       adds those animations to the project's scene as actions to edit (<name>: an animation's name, or
       <file>:<name> where two files have one of that name); the build writes the bones they change into the
       game's animation files. Close the scene in Blender first.
+  modstudio retarget <project> [--proportions on|off] [--motion-from <model>|none] [--other-lengths on|off]
+                     [--add-from <model>|none] [--only <words>]
+      how the project's build fits animations to its model (shown without options). --proportions on: the
+      game's bones the scene moves take the scene's places, and every animation the model plays (its actors',
+      its own, its cutscenes) is fitted to them: a character made a child, say. Rotations stay the game's;
+      translations are fitted bone by bone, the hips over the feet. --motion-from <model>: the model's clips
+      that the other model (a romfs path, or a name: Player_Adult) has under the same names are taken from it,
+      retargeted to the model's skeleton (another character's motion); those of another length too with
+      --other-lengths on (the game's sounds and effects for their frames stay at their frames).
+      --add-from <model>: the other model's clips the model lacks are added to its animation files, retargeted
+      (child Link given adult Link's hammer swings, say); --only <words>: just those whose names hold one of
+      the words (quoted, spaces between them; an empty one for all).
 
 These take --settings <file> (default: settings.json beside modstudio, which is the app's when the two sit in
 one folder).
@@ -83,7 +97,8 @@ impl<E: std::fmt::Display> From<E> for Failure {
 }
 
 /// Options that take no value.
-const FLAGS: [&str; 7] = [
+const FLAGS: [&str; 8] = [
+    "moved-bones",
     "install",
     "no-check",
     "skip-blender",
@@ -254,6 +269,9 @@ fn replace(args: &Args) -> Result<(), Failure> {
         Path::new(model),
         Path::new(glb),
         Path::new(out),
+        modstudio_core::replace::ReplaceOptions {
+            moved_bones: args.flag("moved-bones"),
+        },
     )?;
     let mut report = serde_json::to_value(&summary)?;
     if let Some(dir) = args.option("textures") {
@@ -458,6 +476,93 @@ fn build_project(args: &Args) -> Result<(), Failure> {
         Some(e) => Err(Failure::Failed(e)),
         None => Ok(()),
     }
+}
+
+fn retarget_command(args: &Args) -> Result<(), Failure> {
+    let [path] = args.positional(1)? else {
+        unreachable!()
+    };
+    let mut p = Project::load(Path::new(path))?;
+    let mut changed = false;
+    if let Some(v) = args.option("proportions") {
+        p.data.retarget.proportions = match v {
+            "on" => true,
+            "off" => false,
+            other => {
+                return Err(Failure::Usage(format!(
+                    "--proportions takes on or off, not {other:?}"
+                )));
+            }
+        };
+        changed = true;
+    }
+    if let Some(v) = args.option("motion-from") {
+        p.data.retarget.motion_from = match v {
+            "none" | "" => None,
+            m => Some(m.to_owned()),
+        };
+        changed = true;
+    }
+    if let Some(v) = args.option("other-lengths") {
+        p.data.retarget.motion_other_lengths = match v {
+            "on" => true,
+            "off" => false,
+            other => {
+                return Err(Failure::Usage(format!(
+                    "--other-lengths takes on or off, not {other:?}"
+                )));
+            }
+        };
+        changed = true;
+    }
+    if let Some(v) = args.option("add-from") {
+        p.data.retarget.add_from = match v {
+            "none" | "" => None,
+            m => Some(m.to_owned()),
+        };
+        changed = true;
+    }
+    if let Some(v) = args.option("only") {
+        p.data.retarget.add_filter = v.to_owned();
+        changed = true;
+    }
+    if changed {
+        p.save()?;
+    }
+    println!(
+        "{}: proportions {}",
+        p.data.name,
+        if p.data.retarget.proportions {
+            "on (bones the scene moves take its places; the animations are fitted)"
+        } else {
+            "off (the game's skeleton; bones the scene moves are put back)"
+        }
+    );
+    match &p.data.retarget.motion_from {
+        Some(m) => println!(
+            "  motion from {m} (clips of the same names{})",
+            if p.data.retarget.motion_other_lengths {
+                ", any length"
+            } else {
+                " and lengths"
+            }
+        ),
+        None => println!("  its own motion"),
+    }
+    if let Some(m) = &p.data.retarget.add_from {
+        println!(
+            "  the clips it lacks added from {m}{}",
+            if p.data.retarget.add_filter.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (those with {:?} in their names)",
+                    p.data.retarget.add_filter
+                )
+            }
+        );
+    }
+    Ok(())
 }
 
 fn anim_command(args: &Args) -> Result<(), Failure> {
@@ -676,6 +781,7 @@ fn main() -> ExitCode {
         "mods" => Args::parse(&raw[1..]).and_then(|a| mods_command(&a)),
         "cloth" => Args::parse(&raw[1..]).and_then(|a| cloth_command(&a)),
         "anim" => Args::parse(&raw[1..]).and_then(|a| anim_command(&a)),
+        "retarget" => Args::parse(&raw[1..]).and_then(|a| retarget_command(&a)),
         other => Err(Failure::Usage(format!("unknown command {other:?}"))),
     };
     match result {

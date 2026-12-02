@@ -51,6 +51,13 @@ projects, and Blender. Then:
   Bones named `Ph_...`, or with *Simulate as cloth* ticked in the Bone tab, are simulated (a part of the model's
   cloth file is made for them). They swing and bend but keep their roll, with the bend stiffness the game's own cloth
   has; a few models' cloth files have none to copy (the build says so), and there they may twist.
+- **Retargeting** (a project's options): *Fit the animations to moved bones* lets you reshape a character's
+  skeleton in Blender (adult Link made a child, a child grown up): the model takes the scene's bone places, and every
+  animation it plays (its actors', its own, its cutscenes) and its cloth are fitted to them. *Motion from* takes
+  another character's animations of the same names (adult Link's runs and idles for child Link, say), and *Add moves
+  it lacks from* adds the ones it doesn't have (adult Link's hammer swings for child Link). The game's collision,
+  camera and reach stay the character's, held items keep their size, and nothing keeps hands or feet on the world
+  beyond the ground.
 - **Map pieces and objects**: most of the game's map pieces and many objects keep their geometry as *meshlets*
   (small packed clusters) rather than ordinary meshes. They're exported, shown and rebuilt like any other model:
   the build packs your mesh, and each of its distance versions (LODs), into meshlets the way the game's are.

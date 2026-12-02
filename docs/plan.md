@@ -796,6 +796,63 @@ adult Link's cap twisted up to 66 degrees in the test motion (the cap: 14 to 37)
 
 **Next:** new animation names (the sequence files) later.
 
+## Retargeting (2026-11-30, branch `feat/retarget`)
+
+Asked for by a tester: adult Link made a child again, and other characters made younger, look wrong playing their
+own animations, and AI tools did the retargeting badly. Four parts, each checked in game before the next.
+
+**1. New proportions** (`retarget::Proportions`, project option `retarget.proportions`). The scene's moved bones are
+written into the skeleton (`bfres_bones::with_moved`: each moved bone's translation, its rotation and scale kept the
+game's; the inverse bind matrices of every bone whose place changed; rigid and unskinned shapes on them written
+again in the new bone space). Every animation file the model plays is fitted: rotations are kept (with the game's
+rest rotations a bone turned as the game turns it points where the new skeleton has it point); a body bone's
+translation becomes `tT + k (t - tS)` (k its rest lengths' ratio, or its parent's), linear per axis, so curves are
+changed in place (`AnimWriter::transform_curve`: a value-keyed Hermite curve is `q * scale + offset` for values and
+slopes; no two of the game's curves share keys, `examples/anim_sharing.rs`) and files keep their size. The bones
+carrying the model (the top bones and the bones on them: `Skl_Root`, `Ph_Pred_Ankle_*`) keep the game's travel and
+place across the ground and have their height scaled about the ground under the body: the body's lowest point over
+its rest one, measured in the carrier's parent's space (a cutscene's `Root` places and turns the model), so crouches
+and rolls are scaled and a step in a cutscene is kept; those heights get new curves. `examples/retarget_check.rs`
+(every file of adult and child Link and 7 NPCs, skeletons at 0.7): every bone's place relative to its carrier is the
+game's scaled within 0.1 mm, travel within 0.02 mm. Models playing the same files (Dark Link plays adult Link's) take
+the proportions on their own skeletons: the build says so. In game: child Link at 0.8 (legs 0.85) in the lab; child
+Link grown to adult height (1.42, legs 1.12, head 0.88) confirmed by the user.
+
+**2. Cloth follows** (`cloth_fit`). Each simulated part is moved and scaled as a whole (a scale and an offset, fitted
+to the bones it hangs from and moves): particles' rest places and radii; link lengths (standard, stretch,
+compressible, bend links), local range distances, transition distances, bend stiffness's rest curvature (1/s) and
+largest rest height (s^2); an object space skin takes the fit into its bone-from-mesh matrices
+(`inverse(B') S B bfsm`), a bone space skin's local places are taken through it; the bone deform's local transforms
+have their normal row divided by s (a triangle's frame grows s along its edges, s^2 along its normal). Colliders
+follow their bones (offset and size by the bone's ratio). The scene's colliders the user didn't resize take the fit's
+place and size (Blender hangs bone-parented objects from the bone's tail, so a shorter bone moves them by itself).
+Parts with volume constraints (23 in 15 files, which havok-cloth doesn't simulate) and the horses' bone plane
+constraints are left as the game's, with a note. `examples/cloth_fit_check.rs --all` (169 files, models at 0.7, the
+fitted file's gravity scaled for the check): particles exact; settled bones of adult Link within 0.08 mm; files whose
+cloth falls far at rest (68) settle differently with any change and aren't compared.
+
+**3. Another character's motion** (`retarget_motion`, option `motion_from`, `motion_other_lengths`). Each of the
+model's clips the other model has under the same name is retargeted: bones by name, each turning from its rest place
+in the model as the source's does (rotations chained from the bones' own, so scale doesn't skew them; bones resting
+alike in both copy the source's own rotation exactly), translations as part 1. Written as curves with fewer keys
+(`curve_fit`: Hermite keys where the error needs them, Euler angles keyed together against the rotation, as near
+gimbal lock they swing apart; within 0.1 degrees and 0.2 mm). Clips of another length are left unless asked for (the
+game's events would be out of step; taken, the build names their event files). `examples/motion_check.rs`, adult Link's motion on child Link: 1,191 clips in
+9 s, every shared bone within 0.34 degrees of the source's turns, the files 34% larger. Confirmed in game by the user
+(the grown child Link with adult Link's moves).
+
+**4. Clips a model lacks** (option `add_from`, `add_filter`). `AnimWriter::add_anim` adds an animation (a template's
+record, its own tracks and names), and at the end the animation array (header `0x58`, count `0xE2`) is written again
+with the added records and the name dictionary (`0x60`) built again. Each clip goes into the model's actor file
+holding the most clips of its name's first word. No actor pack change is needed: the player's animation sequence
+names every clip either age has. `examples/add_check.rs`: all 1,839 of adult Link's clips child Link lacks added (138
+MB more; `Movable Hammer`: 150 clips, 12 MB), every one found through the dictionary, within 0.44 degrees. Their
+events (sounds, effects) don't come with them. Lab: child Link with adult Link's 50 `Movable_*` clips at the Forest
+Temple capstan still freezes after one push: the freeze isn't the missing clips.
+
+**Not done:** contacts with the world (no IK), a bone map between differently named rigs, events (`.baev`) for taken
+or added clips, 8-bit keys for smaller files.
+
 ## Risks and how they are contained
 
 - **The game's BFRES version is still being worked out upstream** (v10.2+, meshlets, external strings for this

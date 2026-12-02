@@ -136,6 +136,14 @@ export interface BuildReport {
   animations?: string[];
   /** Bones added to the skeleton: "<name> on <parent>" (absent: none). */
   added_bones?: string[];
+  /** The game's bones given the scene's places (new proportions): "<name> <distance> cm" (absent: none). */
+  moved_bones?: string[];
+  /** The animation files fitted to them, a line each (absent: none). */
+  retargeted?: string[];
+  /** The clips taken from another model, a line per file (absent: none). */
+  motion?: string[];
+  /** The clips added from another model, a line per file (absent: none). */
+  added_clips?: string[];
   check?: CheckSummary | null;
   files: string[];
   installed?: string | null;
@@ -152,6 +160,21 @@ export interface ProjectFile {
   cloth_scene?: boolean;
   /** The game animations added to the scene as actions, each `<file>:<name>`. */
   scene_anims?: string[];
+  /** How the build fits animations to the model. */
+  retarget?: RetargetOptions;
+}
+
+export interface RetargetOptions {
+  /** Bones the scene moves take its places; the model's animations and cloth are fitted to them. */
+  proportions?: boolean;
+  /** Another model whose clips of the same names the model takes (its motion). */
+  motion_from?: string | null;
+  /** Its clips of another length too. */
+  motion_other_lengths?: boolean;
+  /** Another model whose clips the model lacks are added to its files. */
+  add_from?: string | null;
+  /** Which: words one of which a clip's name holds (empty: all). */
+  add_filter?: string;
 }
 
 export interface ProjectView {
@@ -266,6 +289,8 @@ export const api = {
     invoke<ArrayBuffer>("model_preview", { path, overlay: overlay ?? null }),
   listProjects: () => invoke<ProjectSummary[]>("list_projects"),
   getProject: (file: string) => invoke<ProjectView>("get_project", { file }),
+  setRetarget: (file: string, retarget: RetargetOptions) =>
+    invoke<ProjectFile>("set_retarget", { file, retarget }),
   openInBlender: (file: string) => invoke<void>("open_in_blender", { file }),
   hasCloth: (s: ClothSource) => invoke<boolean>("has_cloth", { path: s.path, overlay: s.overlay ?? null }),
   clothOpen: (s: ClothSource) =>

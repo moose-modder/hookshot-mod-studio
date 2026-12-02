@@ -321,7 +321,14 @@ fn write(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Each bone's local and model-space matrix.
 pub fn bone_matrices(model: &Model) -> Result<(Vec<Mat4>, Vec<Mat4>)> {
-    let skeleton = &model.skeleton;
+    bone_matrices_of(model, &model.skeleton)
+}
+
+/// [`bone_matrices`] of another skeleton for `model` (its own with bones moved or added).
+pub fn bone_matrices_of(
+    model: &Model,
+    skeleton: &modstudio_formats::bfres::Skeleton,
+) -> Result<(Vec<Mat4>, Vec<Mat4>)> {
     let local: Vec<Mat4> = skeleton
         .bones
         .iter()

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { api, message, type BuildReport, type ProjectView, type SettingsView } from "../lib/api";
+  import { api, message, type BuildReport, type ProjectView, type RetargetOptions, type SettingsView } from "../lib/api";
   import { ago, base, count } from "../lib/format";
   import { go } from "../lib/nav.svelte";
   import { Task } from "../lib/task.svelte";
@@ -107,6 +107,34 @@
     }
   }
 
+  /** The project's retargeting options, saved as they're changed. */
+  async function setRetarget(change: Partial<RetargetOptions>) {
+    if (!view) return;
+    try {
+      view.data = await api.setRetarget(file, { ...(view.data.retarget ?? {}), ...change });
+    } catch (e) {
+      notice = message(e);
+    }
+  }
+  const setProportions = (on: boolean) => setRetarget({ proportions: on });
+
+  /** The characters a project can take motion from (the Models page's characters and player). */
+  let characters = $state<{ path: string; name: string }[]>([]);
+  async function loadCharacters() {
+    try {
+      const list = await api.listModels();
+      characters = list.models
+        .filter((m) => m.category === "Characters" || m.category === "Player" || m.category === "Enemies")
+        .filter((m) => m.path !== view?.data.model)
+        .map((m) => ({ path: m.path, name: m.name }));
+    } catch {
+      characters = [];
+    }
+  }
+  $effect(() => {
+    if (view && characters.length === 0) void loadCharacters();
+  });
+
   let confirmCloth = $state(false);
 
   async function addCloth() {
@@ -200,6 +228,62 @@
 
     <div class="options">
       <label><input type="checkbox" bind:checked={check} disabled={task.running} /> Compare the result with the scene</label>
+      <label
+        title="Bones moved in the scene keep their new places: the model's skeleton takes them, and every animation it plays and its cloth are fitted to them (a character made smaller or a child, say). Off: the game keeps its skeleton and puts moved bones back."
+        ><input
+          type="checkbox"
+          checked={!!view.data.retarget?.proportions}
+          disabled={task.running}
+          onchange={(e) => setProportions(e.currentTarget.checked)}
+        /> Fit the animations to moved bones</label
+      >
+      <label
+        title="The model's animations that this character also has (by name) are taken from it, fitted to the model's skeleton: another character's motion (a child's walk and idles for adult Link, say)."
+        >Motion from
+        <select
+          value={view.data.retarget?.motion_from ?? ""}
+          disabled={task.running}
+          onchange={(e) => setRetarget({ motion_from: e.currentTarget.value || null })}
+        >
+          <option value="">its own</option>
+          {#each characters as c (c.path)}<option value={c.path}>{c.name}</option>{/each}
+        </select></label
+      >
+      {#if view.data.retarget?.motion_from}
+        <label
+          title="Also take the clips the other character has at another length. The game's sounds and effects for those clips stay at their frames, so they can come early or late."
+          ><input
+            type="checkbox"
+            checked={!!view.data.retarget?.motion_other_lengths}
+            disabled={task.running}
+            onchange={(e) => setRetarget({ motion_other_lengths: e.currentTarget.checked })}
+          /> also those of another length</label
+        >
+      {/if}
+      <label
+        title="The moves this character has that the model lacks (by name) are added to the model's animation files, fitted to its skeleton: adult Link's hammer swings for child Link, say. The game plays them where the model's animation sequence asks for them by name."
+        >Add moves it lacks from
+        <select
+          value={view.data.retarget?.add_from ?? ""}
+          disabled={task.running}
+          onchange={(e) => setRetarget({ add_from: e.currentTarget.value || null })}
+        >
+          <option value="">none</option>
+          {#each characters as c (c.path)}<option value={c.path}>{c.name}</option>{/each}
+        </select></label
+      >
+      {#if view.data.retarget?.add_from}
+        <label title="Only the moves whose names hold one of these words (spaces between them); empty: all of them, which can add a lot."
+          >only
+          <input
+            type="text"
+            placeholder="e.g. Hammer Movable"
+            value={view.data.retarget?.add_filter ?? ""}
+            disabled={task.running}
+            onchange={(e) => setRetarget({ add_filter: e.currentTarget.value.trim() })}
+          /></label
+        >
+      {/if}
       {#if stale}<span class="pill warn">The scene changed since the last build</span>{/if}
       {#if !canBuild}<span class="pill warn">Finish the setup in Settings to build</span>{/if}
     </div>
@@ -356,6 +440,46 @@
               <h3>Bones added</h3>
               <ul class="warnings">
                 {#each report.added_bones as b, i (i)}<li>{b}</li>{/each}
+              </ul>
+            </div>
+          {/if}
+
+          {#if report.moved_bones?.length}
+            <div class="card pad">
+              <h3>Skeleton changed</h3>
+              <p class="muted">
+                {report.moved_bones.length} bone(s) at the scene's places; the model's animations and cloth fitted to them
+              </p>
+              <ul class="warnings">
+                {#each report.moved_bones.slice(0, 12) as b, i (i)}<li>{b}</li>{/each}
+                {#if report.moved_bones.length > 12}<li>...</li>{/if}
+              </ul>
+            </div>
+          {/if}
+
+          {#if report.retargeted?.length}
+            <div class="card pad">
+              <h3>Animations fitted</h3>
+              <ul class="warnings">
+                {#each report.retargeted as c, i (i)}<li>{c}</li>{/each}
+              </ul>
+            </div>
+          {/if}
+
+          {#if report.motion?.length}
+            <div class="card pad">
+              <h3>Motion taken</h3>
+              <ul class="warnings">
+                {#each report.motion as c, i (i)}<li>{c}</li>{/each}
+              </ul>
+            </div>
+          {/if}
+
+          {#if report.added_clips?.length}
+            <div class="card pad">
+              <h3>Moves added</h3>
+              <ul class="warnings">
+                {#each report.added_clips as c, i (i)}<li>{c}</li>{/each}
               </ul>
             </div>
           {/if}

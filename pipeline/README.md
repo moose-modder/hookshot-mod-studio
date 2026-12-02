@@ -358,7 +358,11 @@ it; `modstudio settings --hookshot <Hookshot folder> --workspace <dir>` too.
   - A **moved bone** (in edit mode): the game's animations set each animated bone's own position (the
     townsman's animations hold the rest positions of most of his bones, `examples/anim_probe.rs`), so it would
     be put back. The mesh stays as modelled and bends around the bone's place in the game; the log lists moved
-    bones. Reshape the mesh instead.
+    bones. Reshape the mesh instead, or turn on the project's *Fit the animations to moved bones*
+    (`modstudio retarget <project> --proportions on`): then the model takes the scene's bone places (each bone's
+    rotation stays the game's), and every animation the model plays and its cloth file are fitted to them
+    (docs/plan.md, *Retargeting*). A uniformly smaller or larger armature is then taken as meant, unless its size is
+    a power of ten (a glTF import's unit scale).
   - **Scene size.** The model has to be at the game's size: the game keeps its skeleton, so a model built 100
     times larger is drawn 100 times larger around it (the camera ends up inside it and it looks like nothing is
     there). Keep the scene's unit scale at 1: Blender's glTF import into a scene with unit scale 0.01 makes the

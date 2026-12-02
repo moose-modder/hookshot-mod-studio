@@ -408,7 +408,7 @@ fn bone_edit(
 
 /// The game's event file for the animations of `file` (`AnimationEvent/Animation/<name>.anim.baev.zs`: sounds,
 /// effects and the like at given frames), if it has one.
-fn event_file(romfs: &Romfs, file: &str) -> Option<String> {
+pub(crate) fn event_file(romfs: &Romfs, file: &str) -> Option<String> {
     let stem = file.rsplit('/').next()?.strip_suffix(".anim.bfres.zs")?;
     let rel = format!("AnimationEvent/Animation/{stem}.anim.baev.zs");
     romfs.root().join(&rel).is_file().then_some(rel)
@@ -469,7 +469,7 @@ fn fit_to(edit: &mut BoneEdit, n: usize) {
                 let last = *values.last().expect("a value");
                 values.resize(n, last);
             }
-            CurveEdit::Keep(_) => {}
+            CurveEdit::Keep(_) | CurveEdit::Keyed { .. } | CurveEdit::KeyedQuaternion { .. } => {}
         }
     }
 }
@@ -685,7 +685,15 @@ pub fn add_to_scene(
     progress: &mut crate::progress::Progress,
 ) -> Result<Vec<BlenderAnim>> {
     let blender = settings.blender()?;
-    let romfs = settings.romfs()?;
+    // with new proportions, the built model and its fitted animations (where a build made them): the scene's
+    // armature is the moved skeleton
+    let romfs = if project.data.retarget.proportions
+        && project.mod_romfs().join(&project.data.model).is_file()
+    {
+        settings.romfs()?.with_overlay(project.mod_romfs())
+    } else {
+        settings.romfs()?
+    };
     progress.step("The animations");
     let dir = project.dir().join(SCENE_DIR);
     let mut headers = Vec::new();

@@ -242,23 +242,23 @@ fn same_all(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(*x, *y))
 }
 
-fn havok(source: &str) -> impl Fn(havok_formats::Error) -> Error + '_ {
+pub(crate) fn havok(source: &str) -> impl Fn(havok_formats::Error) -> Error + '_ {
     move |e| Error(format!("{source}: {e}"))
 }
 
 /// A cloth data's objects as values: its sim cloths, and its simulate operators with the sim cloth each runs.
-type DataValues<'t, 'a> = (Vec<Value<'t, 'a>>, Vec<(usize, Value<'t, 'a>)>);
+pub(crate) type DataValues<'t, 'a> = (Vec<Value<'t, 'a>>, Vec<(usize, Value<'t, 'a>)>);
 
 /// The cloth's objects as values of the tagfile, beside havok-formats' reading of them (the same order).
-struct Values<'t, 'a> {
+pub(crate) struct Values<'t, 'a> {
     /// Per cloth data.
-    datas: Vec<DataValues<'t, 'a>>,
+    pub(crate) datas: Vec<DataValues<'t, 'a>>,
     /// The item an object's first byte starts.
-    item_at: HashMap<usize, usize>,
+    pub(crate) item_at: HashMap<usize, usize>,
 }
 
 impl<'t, 'a> Values<'t, 'a> {
-    fn read(tag: &'t Tagfile<'a>) -> havok_formats::Result<Self> {
+    pub(crate) fn read(tag: &'t Tagfile<'a>) -> havok_formats::Result<Self> {
         let mut datas = Vec::new();
         let mut item_at = HashMap::new();
         for (index, item) in tag.items.iter().enumerate().skip(1) {
@@ -293,7 +293,7 @@ impl<'t, 'a> Values<'t, 'a> {
     }
 
     /// The items of a sim cloth's colliders, in its order.
-    fn collider_items(&self, sim: Value<'t, 'a>) -> havok_formats::Result<Vec<usize>> {
+    pub(crate) fn collider_items(&self, sim: Value<'t, 'a>) -> havok_formats::Result<Vec<usize>> {
         let list = sim.field("perInstanceCollidables")?.array()?;
         let mut out = Vec::new();
         for c in 0..list.len() {
@@ -305,15 +305,15 @@ impl<'t, 'a> Values<'t, 'a> {
 }
 
 /// Changes to an editable copy of a tagfile, by the values a [`Tagfile`] reads: each written where the value is.
-struct Patcher {
-    image: TagfileImage,
+pub(crate) struct Patcher {
+    pub(crate) image: TagfileImage,
     /// Each item's place in DATA (start, end, item), by start.
     spans: Vec<(usize, usize, usize)>,
-    changed: bool,
+    pub(crate) changed: bool,
 }
 
 impl Patcher {
-    fn new(tag: &Tagfile) -> havok_formats::Result<Self> {
+    pub(crate) fn new(tag: &Tagfile) -> havok_formats::Result<Self> {
         let image = tag.image()?;
         let mut spans: Vec<(usize, usize, usize)> = tag
             .items
@@ -349,13 +349,13 @@ impl Patcher {
     }
 
     /// A float32 value.
-    fn float(&mut self, v: Value, x: f32) -> Result<()> {
+    pub(crate) fn float(&mut self, v: Value, x: f32) -> Result<()> {
         v.float().map_err(|e| Error(e.to_string()))?;
         self.write(v.offset, &x.to_le_bytes())
     }
 
     /// The first `xs.len()` floats of an array of floats (a vector or matrix), each where it is.
-    fn floats(&mut self, v: Value, xs: &[f32]) -> Result<()> {
+    pub(crate) fn floats(&mut self, v: Value, xs: &[f32]) -> Result<()> {
         let a = v.array().map_err(|e| Error(e.to_string()))?;
         for (i, &x) in xs.iter().enumerate() {
             self.float(a.get(i).map_err(|e| Error(e.to_string()))?, x)?;
@@ -552,7 +552,7 @@ fn inherited<T>(
 }
 
 /// The world transform at rest of every bone of each transform set of a cloth data (its skeleton of that name).
-fn rest_sets(
+pub(crate) fn rest_sets(
     data: &cloth::Cloth,
     skeletons: &[animation::Skeleton],
 ) -> Vec<Option<(Vec<String>, Vec<Mat4>)>> {
@@ -753,7 +753,7 @@ fn driven_centre(data: &cloth::Cloth, rest: &[Option<(Vec<String>, Vec<Mat4>)>])
 }
 
 /// A place with the fourth row exactly `0 0 0 1` (the file's matrices hold other numbers in unused lanes).
-fn rigid(m: &Mat4) -> Mat4 {
+pub(crate) fn rigid(m: &Mat4) -> Mat4 {
     let mut out = *m;
     out[3] = 0.0;
     out[7] = 0.0;
@@ -1438,7 +1438,7 @@ fn bone_offset(
 
 /// The floats of a collidable's `transform` for `place`: an `hkPreciseTransform`'s first 19 (the rotation's columns
 /// and the translation, their fourth lanes kept, the translation's adjustment zeroed), or an `hkTransform`'s 16.
-fn transform_floats(t: Value, place: &Mat4) -> havok_formats::Result<Vec<f32>> {
+pub(crate) fn transform_floats(t: Value, place: &Mat4) -> havok_formats::Result<Vec<f32>> {
     if t.type_name() == "hkPreciseTransform" {
         let mut f = t.vector::<20>()?;
         for col in 0..3 {
@@ -1457,7 +1457,7 @@ fn transform_floats(t: Value, place: &Mat4) -> havok_formats::Result<Vec<f32>> {
 }
 
 /// A member of `v` by a dotted path (`sphere.pos`).
-fn path<'t, 'a>(v: Value<'t, 'a>, path: &str) -> havok_formats::Result<Value<'t, 'a>> {
+pub(crate) fn path<'t, 'a>(v: Value<'t, 'a>, path: &str) -> havok_formats::Result<Value<'t, 'a>> {
     let mut v = v;
     for name in path.split('.') {
         v = v.field(name)?;
@@ -1674,7 +1674,7 @@ fn add_to_params(params: &[u8], names: &[String]) -> Result<Vec<u8>> {
 }
 
 /// Shapes the same within [`same`].
-fn same_shape(a: &SceneShape, b: &SceneShape) -> bool {
+pub(crate) fn same_shape(a: &SceneShape, b: &SceneShape) -> bool {
     match (a, b) {
         (
             SceneShape::Capsule { start, end, radius },

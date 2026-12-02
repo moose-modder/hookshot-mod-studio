@@ -77,6 +77,18 @@ pub struct BuildReport {
     /// Bones added to the skeleton (the scene's bones the game's hasn't): "<name> on <parent>".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_bones: Vec<String>,
+    /// The game's bones given the scene's places (new proportions): "<name> <distance> cm".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_bones: Vec<String>,
+    /// The animation files fitted to them, a line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retargeted: Vec<String>,
+    /// The clips taken from another model (its motion), a line per file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub motion: Vec<String>,
+    /// The clips added from another model (ones the model lacked), a line per file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_clips: Vec<String>,
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckSummary>,
@@ -135,7 +147,8 @@ pub struct Difference {
 
 /// The model's animation skeleton files (`<animation file>.Skeleton.bfres.zs` beside an animation file its actors
 /// give it) that are its skeleton bone for bone, written into `mod_romfs` with the bones the built model (`built`) has
-/// after the game's (`bfres_write::write_skeleton`). A line for each (a warning: starting with `!`).
+/// after the game's, and the game's bones it moved at their new places (`bfres_write::write_skeleton`). A line for
+/// each (a warning: starting with `!`).
 fn animation_skeletons(
     romfs: &Romfs,
     settings: &crate::settings::Settings,
@@ -176,7 +189,17 @@ fn animation_skeletons(
             translation: b.translation,
         })
         .collect();
-    if new_bones.is_empty() {
+    // the game's bones the built model has elsewhere (new proportions)
+    let moved: Vec<(usize, [f32; 3])> = game_model
+        .skeleton
+        .bones
+        .iter()
+        .zip(&built_model.skeleton.bones)
+        .enumerate()
+        .filter(|(_, (g, b))| g.name == b.name && g.translation != b.translation)
+        .map(|(i, (_, b))| (i, b.translation))
+        .collect();
+    if new_bones.is_empty() && moved.is_empty() {
         return Ok(Vec::new());
     }
     let model_name = model_rel.to_string_lossy().replace('\\', "/");
@@ -198,11 +221,11 @@ fn animation_skeletons(
         let names: Vec<&str> = m.skeleton.bones.iter().map(|x| x.name.as_str()).collect();
         if names != game_names {
             lines.push(format!(
-                "!{skeleton_file}: not the model's skeleton bone for bone, so left as it is: the animations of {file} won't move the bones added"
+                "!{skeleton_file}: not the model's skeleton bone for bone, so left as it is: the animations of {file} won't move the bones added, nor take the bones' new places"
             ));
             continue;
         }
-        let written = modstudio_formats::bfres_write::write_skeleton(&b, &new_bones)
+        let written = modstudio_formats::bfres_write::write_skeleton(&b, &new_bones, &moved)
             .context(&skeleton_file)?;
         Bfres::parse(&written, Some(&strings)).context(format!(
             "{skeleton_file}: reading the written skeleton back"
@@ -213,7 +236,12 @@ fn animation_skeletons(
         }
         std::fs::write(&out, modstudio_formats::zs::compress(&written)).context(out.display())?;
         lines.push(format!(
-            "{skeleton_file}: the bones added too (the skeleton {file}'s animations play on)"
+            "{skeleton_file}: {} too (the skeleton {file}'s animations play on)",
+            match (new_bones.is_empty(), moved.is_empty()) {
+                (false, true) => "the bones added",
+                (true, false) => "the bones' new places",
+                _ => "the bones added and the bones' new places",
+            }
         ));
     }
     Ok(lines)
@@ -352,7 +380,10 @@ fn run(
             fsutil::remove_file(&mod_romfs.join(TEXTURE_DIR).join(rel))?;
         }
     }
-    let summary = replace::replace_model(&romfs, model_rel, &glb, &mod_romfs)?;
+    let replace_options = replace::ReplaceOptions {
+        moved_bones: project.data.retarget.proportions,
+    };
+    let summary = replace::replace_model(&romfs, model_rel, &glb, &mod_romfs, replace_options)?;
     for s in &summary.geometry.shapes {
         progress.line(format!(
             "{:44} {:9} {:>6} vertices {:>6} triangles",
@@ -366,6 +397,26 @@ fn run(
         ));
     }
     report.added_bones.clone_from(&summary.geometry.added_bones);
+    if !summary.geometry.moved_bones.is_empty() {
+        progress.line(format!(
+            "{} bone(s) at the scene's places: {}{}",
+            summary.geometry.moved_bones.len(),
+            summary
+                .geometry
+                .moved_bones
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if summary.geometry.moved_bones.len() > 8 {
+                ", ..."
+            } else {
+                ""
+            }
+        ));
+    }
+    report.moved_bones.clone_from(&summary.geometry.moved_bones);
     report
         .warnings
         .extend(summary.geometry.warnings.iter().cloned());
@@ -381,7 +432,7 @@ fn run(
             fsutil::remove_file(&model_dir.join(rel))?;
         }
     }
-    if !summary.geometry.added_names.is_empty() {
+    if !summary.geometry.added_names.is_empty() || !summary.geometry.moved_bones.is_empty() {
         for line in animation_skeletons(&romfs, settings, model_rel, &summary.model, &mod_romfs)? {
             if let Some(w) = line.strip_prefix('!') {
                 progress.warn(w.to_owned());
@@ -428,20 +479,65 @@ fn run(
             fsutil::remove_file(&cloth_dir.join(rel))?;
         }
     }
+    // new proportions: the model's cloth file fitted to the bones the scene moved (the scene's cloth edits apply on
+    // top of it)
+    let built_model_file = mod_romfs.join(&project.data.model);
+    let mut fitted_cloth: Option<crate::retarget::ClothFitted> = None;
+    if !summary.geometry.moved_bones.is_empty() && built_model_file.is_file() {
+        progress.step("Fitting the cloth to the skeleton");
+        if let Some(f) = crate::retarget::fit_model_cloth(
+            &romfs,
+            Some(&settings.cache_dir()),
+            &project.data.model,
+            &built_model_file.to_string_lossy(),
+        )? {
+            for l in &f.fitted.lines {
+                progress.line(l.clone());
+            }
+            for w in &f.fitted.warnings {
+                progress.warn(w.clone());
+                report.warnings.push(w.clone());
+            }
+            report.cloth.extend(f.fitted.lines.iter().cloned());
+            fitted_cloth = Some(f);
+        }
+        progress.check()?;
+    }
+    let fitted_bytes = |source: &str| -> Option<&Vec<u8>> {
+        fitted_cloth
+            .as_ref()
+            .filter(|f| f.source == source)
+            .and_then(|f| f.fitted.bytes.as_ref())
+    };
+    let mut cloth_written = false;
     let cloth_edits = work.join(cloth_edit::EDITS_FILE);
     if cloth_edits.is_file() {
         progress.step("Cloth");
         let text = std::fs::read_to_string(&cloth_edits).context(cloth_edits.display())?;
-        let edited: cloth_edit::ClothScene =
+        let mut edited: cloth_edit::ClothScene =
             serde_json::from_str(&text).context(cloth_edits.display())?;
         let game_file = romfs.root().join(&edited.source);
-        let bytes = std::fs::read(&game_file).context(game_file.display())?;
+        let game_bytes = std::fs::read(&game_file).context(game_file.display())?;
+        // the fitted file where the bones moved: colliders the scene left on their bones take its places and sizes
+        let bytes = match fitted_bytes(&edited.source) {
+            Some(b) => {
+                let game_scene = cloth_edit::scene_of(&game_bytes, &edited.source)?;
+                let fitted_scene = cloth_edit::scene_of(b, &edited.source)?;
+                crate::cloth_fit::keep_fitted_colliders(&mut edited, &game_scene, &fitted_scene);
+                b.clone()
+            }
+            None => game_bytes,
+        };
         let applied = cloth_edit::apply(&bytes, &edited)?;
         for w in &applied.warnings {
             progress.warn(w.clone());
             report.warnings.push(w.clone());
         }
-        match applied.bytes {
+        let fitted_only = applied.bytes.is_none() && fitted_bytes(&edited.source).is_some();
+        match applied
+            .bytes
+            .or_else(|| fitted_bytes(&edited.source).cloned())
+        {
             Some(written) => {
                 // it has to simulate before it goes into the mod
                 let mut live = cloth::LiveCloth::new(&written, &edited.source)?;
@@ -457,10 +553,16 @@ fn run(
                     progress.line(c.clone());
                 }
                 progress.line(format!(
-                    "{} written (it reads back and simulates)",
-                    edited.source
+                    "{} written{} (it reads back and simulates)",
+                    edited.source,
+                    if fitted_only {
+                        ", fitted to the skeleton"
+                    } else {
+                        ""
+                    }
                 ));
-                report.cloth = applied.changes;
+                report.cloth.extend(applied.changes);
+                cloth_written = true;
                 // another model given the same file changes too; the model's other cloth files don't
                 for w in cloth::cloth_notes(
                     romfs.root(),
@@ -475,6 +577,25 @@ fn run(
             None => progress.line("as the game has it: the game's cloth file is used"),
         }
         progress.check()?;
+    }
+    // the fitted cloth file alone (no cloth in the scene)
+    if !cloth_written
+        && let Some(f) = &fitted_cloth
+        && let Some(bytes) = &f.fitted.bytes
+    {
+        let mut live = cloth::LiveCloth::new(bytes, &f.source)?;
+        for _ in 0..60 {
+            live.step(&crate::math::IDENTITY, 1.0 / cloth::FPS as f32)?;
+        }
+        let out = mod_romfs.join(&f.source);
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir).context(dir.display())?;
+        }
+        std::fs::write(&out, bytes).context(out.display())?;
+        progress.line(format!(
+            "{} written, fitted to the skeleton (it reads back and simulates)",
+            f.source
+        ));
     }
 
     // 3b2. New cloth parts: chains of bones the build added named Ph_... (the game's prefix for bones its physics
@@ -581,17 +702,107 @@ fn run(
             fsutil::remove_file(&model_dir.join(rel))?;
         }
     }
+    // the skeleton the scene's armature is: the built model's (with the bones the build added) where written
+    let built = mod_romfs.join(&project.data.model);
+    let skeleton_model = if built.is_file() {
+        built.to_string_lossy().into_owned()
+    } else {
+        project.data.model.clone()
+    };
+    // 3c1. New proportions: every animation the model plays fitted to the bones the scene moved
+    report.retargeted.clear();
+    if !summary.geometry.moved_bones.is_empty() && built.is_file() {
+        progress.step("Fitting the animations to the skeleton");
+        let fitted = crate::retarget::fit_model_files(
+            &romfs,
+            Some(&settings.cache_dir()),
+            &project.data.model,
+            &skeleton_model,
+            &mod_romfs,
+        )?;
+        for l in &fitted.lines {
+            progress.line(l.clone());
+        }
+        for w in &fitted.warnings {
+            progress.warn(w.clone());
+            report.warnings.push(w.clone());
+        }
+        if fitted.files.is_empty() {
+            progress.line("no animation moves the bones moved");
+        }
+        report.retargeted = fitted.lines;
+        progress.check()?;
+    }
+    // 3c2. Another character's motion: the model's clips the other model has under the same names, taken from it
+    // (retargeted to the built skeleton; the files fitted above are the base)
+    if let Some(source) = project.data.retarget.motion_from.clone() {
+        progress.step("Taking the motion of another model");
+        let with_fitted = Romfs::open(romfs.root())?.with_overlay(&mod_romfs);
+        let source = if source.contains('/') {
+            source
+        } else {
+            format!("Model/{source}.{source}.bfres.zs")
+        };
+        let taken = crate::retarget_motion::take_motion(
+            &with_fitted,
+            Some(&settings.cache_dir()),
+            &source,
+            &project.data.model,
+            &skeleton_model,
+            &mod_romfs,
+            project.data.retarget.motion_other_lengths,
+        )?;
+        for l in &taken.lines {
+            progress.line(l.clone());
+        }
+        for n in &taken.notes {
+            progress.warn(n.clone());
+            report.warnings.push(n.clone());
+        }
+        if taken.taken == 0 {
+            progress.line("the other model has no clip of the same name and length");
+        }
+        report.motion = taken.lines;
+        progress.check()?;
+    }
+    // 3c3. Clips the model lacks, added from another model (retargeted to the built skeleton, into the files written
+    // above or the game's)
+    if let Some(source) = project.data.retarget.add_from.clone() {
+        progress.step("Adding the clips the model lacks");
+        let with_written = Romfs::open(romfs.root())?.with_overlay(&mod_romfs);
+        let source = if source.contains('/') {
+            source
+        } else {
+            format!("Model/{source}.{source}.bfres.zs")
+        };
+        let added = crate::retarget_motion::add_missing(
+            &with_written,
+            Some(&settings.cache_dir()),
+            &source,
+            &project.data.model,
+            &skeleton_model,
+            &mod_romfs,
+            &project.data.retarget.add_filter,
+        )?;
+        for l in &added.lines {
+            progress.line(l.clone());
+        }
+        for n in &added.notes {
+            progress.warn(n.clone());
+            report.warnings.push(n.clone());
+        }
+        if added.added == 0 {
+            progress.line("the other model has no clip the model lacks (that the filter asks for)");
+        }
+        report.added_clips = added.lines;
+        progress.check()?;
+    }
     let anim_edits = work.join(anim_edit::EDITS_FILE);
     if anim_edits.is_file() {
         progress.step("Animations");
-        // the skeleton the scene's armature is: the built model's (with the bones the build added) where written
-        let built = mod_romfs.join(&project.data.model);
-        let skeleton_model = if built.is_file() {
-            built.to_string_lossy().into_owned()
-        } else {
-            project.data.model.clone()
-        };
-        let applied = anim_edit::apply(&romfs, &skeleton_model, &anim_edits)?;
+        // the game's files, or the ones fitted above
+        let with_fitted = Romfs::open(romfs.root())?.with_overlay(&mod_romfs);
+        let applied = anim_edit::apply(&with_fitted, &skeleton_model, &anim_edits)?;
         for w in &applied.warnings {
             progress.warn(w.clone());
             report.warnings.push(w.clone());

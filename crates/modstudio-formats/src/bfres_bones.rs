@@ -259,9 +259,78 @@ pub fn with_bones(skeleton: &Skeleton, new: &[NewBone]) -> Result<Skeleton> {
     })
 }
 
+/// The skeleton with bones `moved` (each a bone's index and its new translation relative to its parent) given new
+/// places at rest: their translations and transform bits, and the inverse bind matrix of every bone with a smooth
+/// matrix whose place at rest changed (by its own move or one above it). The others are kept exactly as they are.
+/// Rotations and scales stay as they were, so an animation's rotations mean what they meant.
+pub fn with_moved(skeleton: &Skeleton, moved: &[(usize, [f32; 3])]) -> Result<Skeleton> {
+    if moved.is_empty() {
+        return Ok(skeleton.clone());
+    }
+    let euler = skeleton.euler_rotations();
+    let mut bones = skeleton.bones.clone();
+    for &(i, t) in moved {
+        let b = bones
+            .get_mut(i)
+            .ok_or_else(|| invalid(format!("moved bone {i}: past the skeleton")))?;
+        if t.iter().any(|v| !v.is_finite()) {
+            return Err(invalid(format!(
+                "bone {}: its new place isn't finite",
+                b.name
+            )));
+        }
+        b.translation = t;
+        b.flags = (b.flags & !0x0F00_0000) | transform_flags(b.scale, b.rotation, t, euler);
+    }
+    let before = rest_world(&skeleton.bones, euler);
+    let after = rest_world(&bones, euler);
+    let mut inverse_model_matrices = skeleton.inverse_model_matrices.clone();
+    for (i, b) in bones.iter().enumerate() {
+        let Some(s) = b.smooth_matrix else {
+            continue;
+        };
+        if before[i] == after[i] {
+            continue;
+        }
+        let slot = inverse_model_matrices
+            .get_mut(s)
+            .ok_or_else(|| invalid(format!("bone {}: no inverse bind matrix {s}", b.name)))?;
+        *slot = inverse_rows(&after[i]).ok_or_else(|| {
+            invalid(format!(
+                "bone {}: its place at rest can't be undone (scaled to 0)",
+                b.name
+            ))
+        })?;
+    }
+    Ok(Skeleton {
+        bones,
+        inverse_model_matrices,
+        ..skeleton.clone()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_bone_and_what_hangs_from_it_get_new_inverses() {
+        let s = skeleton();
+        // Arm moved from 1 along x to 0.5: its inverse takes (0.5, 0, 0) to its origin; Root's and Eye's stay
+        let x = with_moved(&s, &[(1, [0.5, 0.0, 0.0])]).unwrap();
+        assert_eq!(x.bones[1].translation, [0.5, 0.0, 0.0]);
+        assert_eq!(x.inverse_model_matrices[0], s.inverse_model_matrices[0]);
+        let inv = x.inverse_model_matrices[1];
+        let o = [0, 1, 2].map(|r| inv[r * 4] * 0.5 + inv[r * 4 + 3]);
+        assert!(o.iter().all(|v| v.abs() < 1e-6), "{o:?}");
+        // Root moved: every smooth bone below it changes; the rigid one has no inverse to change
+        let y = with_moved(&s, &[(0, [0.0, 1.0, 0.0])]).unwrap();
+        assert_ne!(y.inverse_model_matrices[1], s.inverse_model_matrices[1]);
+        assert_eq!(y.bones[0].flags & 0x0800_0000, 0);
+        assert_eq!(s.bones[0].flags & 0x0F00_0000, 0);
+        assert!(with_moved(&s, &[(7, [0.0; 3])]).is_err());
+        assert!(with_moved(&s, &[(1, [f32::NAN, 0.0, 0.0])]).is_err());
+    }
 
     fn bone(name: &str, parent: Option<usize>, t: [f32; 3], r: [f32; 4]) -> Bone {
         Bone {

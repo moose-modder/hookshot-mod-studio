@@ -111,9 +111,9 @@ fn main() {
             skeletons += 1;
         }
         let written = if skeleton_only {
-            write_skeleton(&b, &new)
+            write_skeleton(&b, &new, &[])
         } else {
-            write_edited(&b, &BTreeMap::new(), &new, &BTreeMap::new())
+            write_edited(&b, &BTreeMap::new(), &new, &BTreeMap::new(), &[])
         };
         let out = match written {
             Ok(o) => o,
@@ -187,7 +187,7 @@ fn main() {
             moved_gpu += 1;
         }
         let again = if skeleton_only {
-            write_skeleton(&back, &[])
+            write_skeleton(&back, &[], &[])
         } else {
             write(&back, &BTreeMap::new())
         };

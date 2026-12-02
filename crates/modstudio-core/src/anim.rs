@@ -156,18 +156,18 @@ pub fn list(romfs: &Romfs, cache_dir: Option<&Path>, model: &str) -> Result<Vec<
 
 /// A bone of the model's skeleton, at rest relative to its parent.
 #[derive(Debug, Clone)]
-pub(crate) struct SkelBone {
-    pub(crate) name: String,
-    pub(crate) parent: Option<usize>,
-    pub(crate) translation: [f32; 3],
-    pub(crate) rotation: Quat,
+pub struct SkelBone {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub translation: [f32; 3],
+    pub rotation: Quat,
     /// The rotation as Euler angles (XYZ), where the skeleton keeps them so.
-    pub(crate) euler: [f32; 3],
-    pub(crate) scale: [f32; 3],
+    pub euler: [f32; 3],
+    pub scale: [f32; 3],
 }
 
 /// The skeleton of the model file `model` (its first model's).
-pub(crate) fn load_skeleton(
+pub fn load_skeleton(
     romfs: &Romfs,
     decoder: &mut modstudio_formats::zs::Decoder,
     strings: &modstudio_formats::bfres::ExternalStrings,
@@ -204,7 +204,7 @@ pub(crate) fn load_skeleton(
 }
 
 /// Each bone's place in the model at rest (`skeleton`'s order).
-pub(crate) fn rest_world(skeleton: &[SkelBone]) -> Vec<Mat4> {
+pub fn rest_world(skeleton: &[SkelBone]) -> Vec<Mat4> {
     let mut world: Vec<Option<Mat4>> = vec![None; skeleton.len()];
     fn place(skeleton: &[SkelBone], i: usize, world: &mut Vec<Option<Mat4>>, depth: usize) -> Mat4 {
         if let Some(m) = world[i] {
@@ -360,7 +360,8 @@ impl Clip {
         Ok(Self::sample(file, &anim, skeleton))
     }
 
-    pub(crate) fn sample(file: &str, anim: &SkeletalAnim, skeleton: Vec<SkelBone>) -> Clip {
+    /// Samples `anim` (of file `file`) with `skeleton`.
+    pub fn sample(file: &str, anim: &SkeletalAnim, skeleton: Vec<SkelBone>) -> Clip {
         let by_name: HashMap<&str, usize> = skeleton
             .iter()
             .enumerate()

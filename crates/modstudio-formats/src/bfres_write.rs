@@ -156,13 +156,15 @@ impl Relocations {
 
 /// Writes `bfres` (its first and only model) with `replace`'s shapes (by index) given new geometry.
 pub fn write(bfres: &Bfres, replace: &BTreeMap<usize, ShapeGeometry>) -> Result<Vec<u8>> {
-    write_edited(bfres, replace, &[], &BTreeMap::new())
+    write_edited(bfres, replace, &[], &BTreeMap::new(), &[])
 }
 
 /// Writes `bfres` (its first and only model) with `replace`'s shapes (by index) given new geometry, `new_bones`
 /// added to its skeleton ([`bfres_bones::with_bones`]: the replaced shapes' vertices index the matrices of that
 /// skeleton), and `skin_bones`' shapes given a new list of the bones they're skinned to (bone indices, ascending,
-/// in that skeleton), their bounding spheres one per bone of it.
+/// in that skeleton), their bounding spheres one per bone of it. `moved`: the game's bones given new places at rest
+/// (a bone's index and its translation relative to its parent, [`bfres_bones::with_moved`]): their records and the
+/// inverse bind matrices that change with them are patched where they are (or written so with the new arrays).
 ///
 /// With bones added or lists changed, the new arrays (the bones' names, the bone array, the matrix list, the inverse
 /// bind matrices, the name dictionary, the lists and their spheres) go after the file's own data, the skeleton's and
@@ -174,6 +176,7 @@ pub fn write_edited(
     replace: &BTreeMap<usize, ShapeGeometry>,
     new_bones: &[NewBone],
     skin_bones: &BTreeMap<usize, Vec<u16>>,
+    moved: &[(usize, [f32; 3])],
 ) -> Result<Vec<u8>> {
     let d = bfres.data;
     let [model] = bfres.models.as_slice() else {
@@ -239,6 +242,10 @@ pub fn write_edited(
     } else {
         bfres_bones::with_bones(&model.skeleton, new_bones)?
     };
+    if moved.iter().any(|&(i, _)| i >= model.skeleton.bones.len()) {
+        return Err(invalid("a moved bone that isn't one of the game's"));
+    }
+    let skeleton = bfres_bones::with_moved(&skeleton, moved)?;
     let added = new_bones.len();
     let old_smooth = model.skeleton.smooth_count;
     for (&i, list) in skin_bones {
@@ -284,7 +291,9 @@ pub fn write_edited(
     let mut sphere_arrays: BTreeMap<usize, usize> = BTreeMap::new();
     let grows = added > 0 || !skin_bones.is_empty();
     let (mut out, data_end, new_gpu) = if !grows {
-        (d[..gpu].to_vec(), data_section.size, gpu)
+        let mut out = d[..gpu].to_vec();
+        patch_moved(&mut out, d, model, &skeleton)?;
+        (out, data_section.size, gpu)
     } else {
         let mut out = d[..data_section.size].to_vec();
         if added > 0 {
@@ -815,6 +824,12 @@ fn append_skeleton(
         out[at..at + BONE_RECORD].copy_from_slice(d.slice_at(b.at, BONE_RECORD)?);
         let rigid = skeleton.bones[i].rigid_matrix.map_or(-1, |r| r as i16);
         out[at + 0x26..at + 0x28].copy_from_slice(&rigid.to_le_bytes());
+        // a moved bone's place and transform bits (the others' are the same values)
+        let now = &skeleton.bones[i];
+        if now.translation != b.translation || now.flags != b.flags {
+            put_u32(out, at + 0x2C, now.flags);
+            put_f32s(out, at + 0x4C, &now.translation);
+        }
     }
     for (j, nb) in new_bones.iter().enumerate() {
         let b = &skeleton.bones[old_count + j];
@@ -880,10 +895,42 @@ fn append_skeleton(
     Ok(())
 }
 
+/// The game's bones `skeleton` moved ([`bfres_bones::with_moved`]), patched where they are in `out` (the file's data
+/// as it was, `d`): each moved bone's translation and transform bits, and each inverse bind matrix that changed.
+fn patch_moved(out: &mut [u8], d: &[u8], model: &Model, skeleton: &Skeleton) -> Result<()> {
+    for (b, now) in model.skeleton.bones.iter().zip(&skeleton.bones) {
+        if now.translation != b.translation || now.flags != b.flags {
+            put_u32(out, b.at + 0x2C, now.flags);
+            put_f32s(out, b.at + 0x4C, &now.translation);
+        }
+    }
+    let changed: Vec<usize> = (0..model.skeleton.inverse_model_matrices.len())
+        .filter(|&k| {
+            skeleton.inverse_model_matrices.get(k) != model.skeleton.inverse_model_matrices.get(k)
+        })
+        .collect();
+    if !changed.is_empty() {
+        let inverse_at = d.offset_at(model.skeleton.at + 0x20)?;
+        for k in changed {
+            put_f32s(
+                out,
+                inverse_at + k * 48,
+                &skeleton.inverse_model_matrices[k],
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Writes a file holding a skeleton alone (`bfres`: one model without shapes, nothing but its data in its relocation
 /// table's first section: the `*_Animation.Skeleton` files beside some animation files) with `new_bones` added: the
-/// skeleton written after the file's data as [`write_edited`] writes a model's, the relocation table after it.
-pub fn write_skeleton(bfres: &Bfres, new_bones: &[NewBone]) -> Result<Vec<u8>> {
+/// skeleton written after the file's data as [`write_edited`] writes a model's, the relocation table after it; and
+/// `moved` (as [`write_edited`] takes them) given their new places.
+pub fn write_skeleton(
+    bfres: &Bfres,
+    new_bones: &[NewBone],
+    moved: &[(usize, [f32; 3])],
+) -> Result<Vec<u8>> {
     let d = bfres.data;
     let [model] = bfres.models.as_slice() else {
         return Err(unsupported(format!(
@@ -909,7 +956,11 @@ pub fn write_skeleton(bfres: &Bfres, new_bones: &[NewBone]) -> Result<Vec<u8>> {
             "a skeleton file whose relocation table has more than its first section in use",
         ));
     }
-    let skeleton = bfres_bones::with_bones(&model.skeleton, new_bones)?;
+    if moved.iter().any(|&(i, _)| i >= model.skeleton.bones.len()) {
+        return Err(invalid("a moved bone that isn't one of the game's"));
+    }
+    let skeleton =
+        bfres_bones::with_moved(&bfres_bones::with_bones(&model.skeleton, new_bones)?, moved)?;
     let relocated: BTreeSet<usize> = rlt
         .entries_of(0)
         .iter()
@@ -917,7 +968,9 @@ pub fn write_skeleton(bfres: &Bfres, new_bones: &[NewBone]) -> Result<Vec<u8>> {
         .collect();
     let mut out = d[..first.size].to_vec();
     let mut added_entries = Vec::new();
-    if !new_bones.is_empty() {
+    if new_bones.is_empty() {
+        patch_moved(&mut out, d, model, &skeleton)?;
+    } else {
         append_skeleton(
             &mut out,
             d,
@@ -1691,6 +1744,69 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_bone_is_written_in_place_and_with_new_bones() {
+        let file = tiny_bfres();
+        let bfres = Bfres::parse(&file, None).unwrap();
+        let m = &bfres.models[0];
+        // Arm (at x = 1) moved to x = 0.5: in place, the file's size and everything else unchanged
+        let out = write_edited(
+            &bfres,
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            &[(1, [0.5, 0.0, 0.0])],
+        )
+        .unwrap();
+        assert_eq!(out.len(), file.len());
+        let back = Bfres::parse(&out, None).unwrap();
+        let s = &back.models[0].skeleton;
+        assert_eq!(s.bones[1].translation, [0.5, 0.0, 0.0]);
+        let inv = s.inverse_model_matrices[1];
+        assert!((inv[0] * 0.5 + inv[3]).abs() < 1e-6, "{inv:?}");
+        assert_eq!(
+            s.inverse_model_matrices[0],
+            m.skeleton.inverse_model_matrices[0]
+        );
+        let differ = out.iter().zip(&file).filter(|(a, b)| a != b).count();
+        assert!(differ <= 12 + 48, "{differ} bytes changed");
+        // with a bone added on the moved one: the new arrays carry the move, and the new bone sits past it
+        let hand = NewBone {
+            name: "Hand".into(),
+            parent: 1,
+            scale: [1.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            translation: [0.5, 0.0, 0.0],
+        };
+        let mut g = ShapeGeometry::from_shape(m, &m.shapes[0]).unwrap();
+        g.attributes.get_mut("_i0").unwrap()[1] = [2.0, 0.0, 0.0, 0.0];
+        let out = write_edited(
+            &bfres,
+            &BTreeMap::from([(0, g)]),
+            std::slice::from_ref(&hand),
+            &BTreeMap::from([(0, vec![0, 1, 2])]),
+            &[(1, [0.5, 0.0, 0.0])],
+        )
+        .unwrap();
+        crate::bfres_anim_write::check_relocations(&out).unwrap();
+        let back = Bfres::parse(&out, None).unwrap();
+        let s = &back.models[0].skeleton;
+        assert_eq!(s.bones[1].translation, [0.5, 0.0, 0.0]);
+        // Hand at 0.5 past Arm, now at 0.5: (1, 0, 0)
+        let inv = s.inverse_model_matrices[2];
+        assert!((inv[0] + inv[3]).abs() < 1e-6, "{inv:?}");
+        assert!(
+            write_edited(
+                &bfres,
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                &[(9, [0.0; 3])]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_new_bone_is_written_and_reads_back() {
         let file = tiny_bfres();
         let bfres = Bfres::parse(&file, None).unwrap();
@@ -1710,6 +1826,7 @@ mod tests {
             &BTreeMap::from([(0, g.clone())]),
             std::slice::from_ref(&hand),
             &BTreeMap::from([(0, vec![0, 1, 2])]),
+            &[],
         )
         .unwrap();
         crate::bfres_anim_write::check_relocations(&out).unwrap();
@@ -1782,6 +1899,7 @@ mod tests {
             &BTreeMap::from([(0, g.clone())]),
             &bones,
             &BTreeMap::from([(0, vec![0, 301])]),
+            &[],
         )
         .unwrap();
         crate::bfres_anim_write::check_relocations(&out).unwrap();
@@ -1901,7 +2019,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("2 LODs for its 1"), "{e}");
-        let e = write_edited(&bfres, &BTreeMap::new(), &[], &BTreeMap::new())
+        let e = write_edited(&bfres, &BTreeMap::new(), &[], &BTreeMap::new(), &[])
             .unwrap_err()
             .to_string();
         assert!(e.contains("write_meshlets"), "{e}");

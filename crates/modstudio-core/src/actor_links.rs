@@ -101,6 +101,15 @@ impl ActorLinks {
             .unwrap_or_default()
     }
 
+    /// The models the game's actors give the animation file `anims` (a romfs path).
+    pub fn models_playing(&self, anims: &str) -> Vec<&str> {
+        self.models
+            .iter()
+            .filter(|(_, links)| links.anims.iter().any(|l| l.file == anims))
+            .map(|(m, _)| m.as_str())
+            .collect()
+    }
+
     /// The models the game gives the cloth file `cloth` (a romfs path).
     pub fn models_with(&self, cloth: &str) -> Vec<&str> {
         self.models
